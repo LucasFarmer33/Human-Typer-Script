@@ -1,6 +1,6 @@
 # Human Typer
 
-A small desktop app that types your text into any window at a human pace (variable speed, occasional typos that get corrected). Optionally runs the text through [cleverhumanizer.ai](https://cleverhumanizer.ai/) first.
+A small desktop app that types your text into any window at a human pace (variable speed, occasional typos that get corrected, random breaks). Optionally runs the text through [cleverhumanizer.ai](https://cleverhumanizer.ai/) first.
 
 ## Easiest way to run it
 
@@ -28,5 +28,6 @@ py -m PyInstaller --onefile --windowed --name HumanTyper --collect-all playwrigh
 Upload `dist\HumanTyper.exe` to a GitHub Release named so that `releases/latest/download/HumanTyper.exe` resolves.
 
 ## Notes
+- It sometimes takes a short break: after about 35% of sentence endings or new lines (1.5-4 s) and 8% of spaces (0.6-1.8 s). This makes the overall speed lower than the Min/Max WPM settings.
 - Using the keyboard or mouse, or switching windows or tabs, pauses typing. Press the pause key (F9 by default, changeable in the app) to resume.
 - "Humanize first" needs 30-3000 words and depends on the third-party site, which may change or hit capacity limits.

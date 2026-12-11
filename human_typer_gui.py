@@ -46,7 +46,7 @@ if getattr(sys, "frozen", False):
 
 HUMANIZER_URL = "https://cleverhumanizer.ai/"
 
-APP_VERSION = "1.2.0"
+APP_VERSION = "1.3.0"
 REPO = "LucasFarmer33/Human-Typer-Script"
 LATEST_RELEASE_API = f"https://api.github.com/repos/{REPO}/releases/latest"
 FROZEN = getattr(sys, "frozen", False)
@@ -135,6 +135,45 @@ NEIGHBOR_KEYS = {
     "u": "yhij", "v": "cfgb", "w": "qase", "x": "zsdc", "y": "tghu",
     "z": "asx",
 }
+
+
+def send_unicode(text):
+    """Type characters as Unicode, whatever the keyboard layout (Windows only).
+
+    pyautogui silently skips anything outside basic ASCII (curly quotes, dashes, accents).
+    """
+    from ctypes import wintypes as w
+
+    class KeyInput(ctypes.Structure):
+        _fields_ = [("vk", w.WORD), ("scan", w.WORD), ("flags", w.DWORD),
+                    ("time", w.DWORD), ("extra", ctypes.c_size_t)]
+
+    class MouseInput(ctypes.Structure):  # unused, but gives the union its required size
+        _fields_ = [("dx", w.LONG), ("dy", w.LONG), ("data", w.DWORD), ("flags", w.DWORD),
+                    ("time", w.DWORD), ("extra", ctypes.c_size_t)]
+
+    class Union(ctypes.Union):
+        _fields_ = [("ki", KeyInput), ("mi", MouseInput)]
+
+    class Input(ctypes.Structure):
+        _fields_ = [("type", w.DWORD), ("u", Union)]
+
+    data = text.encode("utf-16-le", "surrogatepass")  # emoji take two code units
+    events = []
+    for i in range(0, len(data), 2):
+        unit = int.from_bytes(data[i:i + 2], "little")
+        for flags in (0x0004, 0x0004 | 0x0002):  # KEYEVENTF_UNICODE, then also KEYUP
+            events.append(Input(1, Union(ki=KeyInput(0, unit, flags, 0, 0))))  # INPUT_KEYBOARD
+    batch = (Input * len(events))(*events)
+    _user32.SendInput(len(events), batch, ctypes.sizeof(Input))
+
+
+def type_char(char):
+    if _user32 is None or char.isascii():
+        pyautogui.write(char)
+    else:
+        pyautogui.failSafeCheck()  # keep the screen-corner abort working
+        send_unicode(char)
 
 
 class TyperApp:
@@ -411,6 +450,23 @@ class TyperApp:
         jitter = random.gauss(0, base * 0.25)
         return max(0.02, base + jitter)
 
+    def break_duration(self, char):
+        """Occasionally return a 'thinking' break (seconds) to take after char, else 0."""
+        if char in ".!?\n" and random.random() < 0.35:  # end of a sentence
+            return random.uniform(1.5, 4.0)
+        if char == " " and random.random() < 0.08:      # between words
+            return random.uniform(0.6, 1.8)
+        return 0.0
+
+    def interruptible_sleep(self, seconds):
+        """Sleep, but cut it short on cancel or pause."""
+        end = time.monotonic() + seconds
+        while not (self.cancel_flag or self.paused):
+            remaining = end - time.monotonic()
+            if remaining <= 0:
+                break
+            time.sleep(min(0.05, remaining))
+
     def maybe_typo(self, char):
         c = char.lower()
         chance = self.typo_chance.get() / 100.0
@@ -556,9 +612,11 @@ class TyperApp:
             if not self.wait_for_target(i, total):
                 self.finish("Cancelled mid-way.")
                 return
-            pyautogui.write(char)
+            type_char(char)
             self.progress["value"] = i + 1
             self.status_var.set(f"Typing... {i + 1}/{total}")
+            if i + 1 < total:  # no break after the last character
+                self.interruptible_sleep(self.break_duration(char))
             time.sleep(self.char_delay())
 
         self.finish(f"Done! {total} characters typed.")
