@@ -46,7 +46,7 @@ if getattr(sys, "frozen", False):
 
 HUMANIZER_URL = "https://cleverhumanizer.ai/"
 
-APP_VERSION = "1.3.0"
+APP_VERSION = "1.4.0"
 REPO = "LucasFarmer33/Human-Typer-Script"
 LATEST_RELEASE_API = f"https://api.github.com/repos/{REPO}/releases/latest"
 FROZEN = getattr(sys, "frozen", False)
@@ -64,6 +64,9 @@ SETTINGS_FILE = os.path.join(os.environ.get("LOCALAPPDATA", os.path.expanduser("
                              "HumanTyper", "settings.json")
 DEFAULT_HOTKEY = (0x78, "F9")
 MOUSE_MOVE_TOLERANCE = 25  # pixels of mouse drift ignored before it counts as input
+# (label, chance in %, shortest seconds, longest seconds)
+BREAK_DEFAULTS = (("After a sentence or line", 35, 1.5, 4.0),
+                  ("Between words", 8, 0.6, 1.8))
 
 
 class InputHooks:
@@ -180,8 +183,6 @@ class TyperApp:
     def __init__(self, root):
         self.root = root
         self.root.title(f"Human Typer v{APP_VERSION}")
-        self.root.geometry("520x640")
-        self.root.minsize(480, 560)
         self.root.resizable(True, True)
 
         self.cancel_flag = False
@@ -228,6 +229,21 @@ class TyperApp:
         self.countdown = tk.IntVar(value=5)
         tk.Spinbox(settings_frame, from_=1, to=30, textvariable=self.countdown, width=6).grid(row=1, column=3, padx=4, pady=(10, 0))
 
+        # Random breaks
+        breaks_frame = tk.LabelFrame(root, text="Random breaks (set chance to 0 to turn off)", padx=8, pady=4)
+        breaks_frame.pack(fill="x", padx=12, pady=(0, 6))
+        for col, heading in enumerate(("Chance (%)", "Shortest (sec)", "Longest (sec)"), start=1):
+            tk.Label(breaks_frame, text=heading).grid(row=0, column=col, padx=6)
+        self.break_vars = []
+        for row, (label, *defaults) in enumerate(BREAK_DEFAULTS, start=1):
+            tk.Label(breaks_frame, text=label).grid(row=row, column=0, sticky="w")
+            variables = [tk.DoubleVar(value=v) for v in defaults]
+            for col, (var, top, step) in enumerate(zip(variables, (100, 600, 600), (1, 0.1, 0.1)), start=1):
+                tk.Spinbox(breaks_frame, from_=0, to=top, increment=step, textvariable=var,
+                           width=7).grid(row=row, column=col, padx=6, pady=2)
+                var.set(defaults[col - 1])  # Spinbox resets the value to from_ when created
+            self.break_vars.append(variables)
+
         # Humanizer option
         self.humanize = tk.BooleanVar(value=False)
         tk.Checkbutton(root, text="Humanize first via cleverhumanizer.ai (30-3000 words)",
@@ -269,6 +285,13 @@ class TyperApp:
         tk.Label(root, text="Tip: click into your target window during the countdown.\n"
                              "Press the pause key to pause or resume. Cancel stops completely.",
                  fg="gray", justify="left").pack(anchor="w", padx=12, pady=(10, 0))
+
+        # Size to fit everything, since display scaling changes how much room it needs.
+        root.update_idletasks()
+        width = max(520, breaks_frame.winfo_reqwidth() + 40)
+        height = min(root.winfo_reqheight() + 10, root.winfo_screenheight() - 100)
+        root.geometry(f"{width}x{height}")
+        root.minsize(width - 40, min(560, height))
 
         if FROZEN:
             self.root.after(1500, lambda: threading.Thread(target=self.check_for_update, daemon=True).start())
@@ -452,11 +475,23 @@ class TyperApp:
 
     def break_duration(self, char):
         """Occasionally return a 'thinking' break (seconds) to take after char, else 0."""
-        if char in ".!?\n" and random.random() < 0.35:  # end of a sentence
-            return random.uniform(1.5, 4.0)
-        if char == " " and random.random() < 0.08:      # between words
-            return random.uniform(0.6, 1.8)
+        if char in ".!?\n":
+            chance, low, high = self.breaks[0]
+        elif char == " ":
+            chance, low, high = self.breaks[1]
+        else:
+            return 0.0
+        if random.random() * 100 < chance:
+            return random.uniform(low, high)
         return 0.0
+
+    def read_breaks(self):
+        """Return the break settings as (chance, low, high) rows, or None if one isn't a number."""
+        try:
+            rows = [[max(0.0, v.get()) for v in variables] for variables in self.break_vars]
+        except tk.TclError:
+            return None
+        return [(chance, min(a, b), max(a, b)) for chance, a, b in rows]
 
     def interruptible_sleep(self, seconds):
         """Sleep, but cut it short on cancel or pause."""
@@ -478,6 +513,11 @@ class TyperApp:
         text = self.text_box.get("1.0", "end-1c")
         if not text.strip():
             messagebox.showwarning("No text", "Type or paste something into the text box first.")
+            return
+
+        self.breaks = self.read_breaks()
+        if self.breaks is None:
+            messagebox.showwarning("Check break settings", "The random break settings must all be numbers.")
             return
 
         self.cancel_flag = False
