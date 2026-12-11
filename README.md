@@ -28,5 +28,5 @@ py -m PyInstaller --onefile --windowed --name HumanTyper --collect-all playwrigh
 Upload `dist\HumanTyper.exe` to a GitHub Release named so that `releases/latest/download/HumanTyper.exe` resolves.
 
 ## Notes
-- Move the mouse to a screen corner to emergency-stop typing.
+- Using the keyboard or mouse, or switching windows or tabs, pauses typing. Press the pause key (F9 by default, changeable in the app) to resume.
 - "Humanize first" needs 30-3000 words and depends on the third-party site, which may change or hit capacity limits.

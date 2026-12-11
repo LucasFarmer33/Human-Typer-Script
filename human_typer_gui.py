@@ -46,7 +46,7 @@ if getattr(sys, "frozen", False):
 
 HUMANIZER_URL = "https://cleverhumanizer.ai/"
 
-APP_VERSION = "1.1.0"
+APP_VERSION = "1.2.0"
 REPO = "LucasFarmer33/Human-Typer-Script"
 LATEST_RELEASE_API = f"https://api.github.com/repos/{REPO}/releases/latest"
 FROZEN = getattr(sys, "frozen", False)
@@ -59,6 +59,73 @@ except AttributeError:  # not Windows
 
 def parse_version(v):
     return tuple(int(x) for x in re.findall(r"\d+", v)[:3])
+
+SETTINGS_FILE = os.path.join(os.environ.get("LOCALAPPDATA", os.path.expanduser("~")),
+                             "HumanTyper", "settings.json")
+DEFAULT_HOTKEY = (0x78, "F9")
+MOUSE_MOVE_TOLERANCE = 25  # pixels of mouse drift ignored before it counts as input
+
+
+class InputHooks:
+    """Global Windows keyboard/mouse hooks that report only real (non-injected) input.
+
+    The typer's own keystrokes are flagged as injected by Windows, so they are ignored.
+    Nothing is recorded or stored.
+    """
+
+    def __init__(self, on_key, on_mouse):
+        self.on_key = on_key      # (vk, is_down) -> True to swallow the key
+        self.on_mouse = on_mouse  # (message, x, y) -> None
+        self.ok = False
+        ready = threading.Event()
+        threading.Thread(target=self._run, args=(ready,), daemon=True).start()
+        ready.wait(3)
+
+    def _run(self, ready):
+        from ctypes import wintypes as w
+        user32 = ctypes.WinDLL("user32", use_last_error=True)
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        proc_type = ctypes.WINFUNCTYPE(ctypes.c_ssize_t, ctypes.c_int, w.WPARAM, w.LPARAM)
+        user32.SetWindowsHookExW.argtypes = [ctypes.c_int, proc_type, w.HINSTANCE, w.DWORD]
+        user32.SetWindowsHookExW.restype = w.HHOOK
+        user32.CallNextHookEx.argtypes = [w.HHOOK, ctypes.c_int, w.WPARAM, w.LPARAM]
+        user32.CallNextHookEx.restype = ctypes.c_ssize_t
+        kernel32.GetModuleHandleW.argtypes = [w.LPCWSTR]
+        kernel32.GetModuleHandleW.restype = w.HMODULE
+
+        class KeyInfo(ctypes.Structure):
+            _fields_ = [("vk", w.DWORD), ("scan", w.DWORD), ("flags", w.DWORD),
+                        ("time", w.DWORD), ("extra", ctypes.c_size_t)]
+
+        class MouseInfo(ctypes.Structure):
+            _fields_ = [("pt", w.POINT), ("data", w.DWORD), ("flags", w.DWORD),
+                        ("time", w.DWORD), ("extra", ctypes.c_size_t)]
+
+        def key_proc(code, wparam, lparam):
+            if code == 0:
+                info = ctypes.cast(lparam, ctypes.POINTER(KeyInfo)).contents
+                if not info.flags & 0x10:  # LLKHF_INJECTED
+                    if self.on_key(info.vk, wparam in (0x100, 0x104)):
+                        return 1
+            return user32.CallNextHookEx(None, code, wparam, lparam)
+
+        def mouse_proc(code, wparam, lparam):
+            if code == 0:
+                info = ctypes.cast(lparam, ctypes.POINTER(MouseInfo)).contents
+                if not info.flags & 0x01:  # LLMHF_INJECTED
+                    self.on_mouse(wparam, info.pt.x, info.pt.y)
+            return user32.CallNextHookEx(None, code, wparam, lparam)
+
+        self._procs = (proc_type(key_proc), proc_type(mouse_proc))  # keep references alive
+        module = kernel32.GetModuleHandleW(None)
+        key_hook = user32.SetWindowsHookExW(13, self._procs[0], module, 0)    # WH_KEYBOARD_LL
+        mouse_hook = user32.SetWindowsHookExW(14, self._procs[1], module, 0)  # WH_MOUSE_LL
+        self.ok = bool(key_hook and mouse_hook)
+        ready.set()
+        msg = w.MSG()
+        while user32.GetMessageW(ctypes.byref(msg), None, 0, 0) > 0:
+            pass
+
 
 NEIGHBOR_KEYS = {
     "a": "sqwz", "b": "vghn", "c": "xdfv", "d": "serfcx", "e": "wsdr",
@@ -74,14 +141,25 @@ class TyperApp:
     def __init__(self, root):
         self.root = root
         self.root.title(f"Human Typer v{APP_VERSION}")
-        self.root.geometry("520x570")
-        self.root.minsize(480, 490)
+        self.root.geometry("520x640")
+        self.root.minsize(480, 560)
         self.root.resizable(True, True)
 
         self.cancel_flag = False
         self.typing_thread = None
         self.target_hwnd = None
         self.updating = False
+
+        # Pause state, shared between the input hooks and the typing thread.
+        self.session = False        # a typing run is in progress
+        self.paused = False         # needs the pause key to resume
+        self.armed = False          # actively typing, so user input should pause
+        self.input_pauses = False
+        self.mouse_anchor = None
+        self.hotkey_down = False
+        self.hotkey_vk, self.hotkey_name = self.load_hotkey()
+        self.hooks = InputHooks(self.on_key, self.on_mouse) if _user32 is not None else None
+        hooks_ok = self.hooks is not None and self.hooks.ok
 
         pad = {"padx": 12, "pady": 6}
 
@@ -121,6 +199,17 @@ class TyperApp:
                        variable=self.pause_on_blur,
                        state="normal" if _user32 is not None else "disabled").pack(anchor="w", padx=12)
 
+        self.pause_on_input = tk.BooleanVar(value=hooks_ok)
+        tk.Checkbutton(root, text="Auto-pause if I use the keyboard or mouse",
+                       variable=self.pause_on_input,
+                       state="normal" if hooks_ok else "disabled").pack(anchor="w", padx=12)
+
+        self.hotkey_btn = tk.Button(root, text=f"Pause / resume key: {self.hotkey_name}  (change)",
+                                    command=self.capture_hotkey, state="normal" if hooks_ok else "disabled")
+        self.hotkey_btn.pack(anchor="w", padx=12, pady=(6, 0))
+        self.hotkey_btn.bind("<KeyPress>", self.on_capture)
+        self.capturing = False
+
         # Status / progress
         self.status_var = tk.StringVar(value="Idle")
         tk.Label(root, textvariable=self.status_var, font=("Segoe UI", 10)).pack(anchor="w", **pad)
@@ -139,7 +228,7 @@ class TyperApp:
         self.cancel_btn.grid(row=0, column=1, padx=8)
 
         tk.Label(root, text="Tip: click into your target window during the countdown.\n"
-                             "Move your mouse to a screen corner anytime to emergency-stop.",
+                             "Press the pause key to pause or resume. Cancel stops completely.",
                  fg="gray", justify="left").pack(anchor="w", padx=12, pady=(10, 0))
 
         if FROZEN:
@@ -215,24 +304,105 @@ class TyperApp:
             msg = str(e)
             self.root.after(0, lambda: messagebox.showwarning("Update failed", msg))
 
+    # ---------- pause key ----------
+    def load_hotkey(self):
+        try:
+            with open(SETTINGS_FILE, encoding="utf-8") as f:
+                data = json.load(f)
+            return int(data["hotkey_vk"]), str(data["hotkey_name"])
+        except (OSError, ValueError, KeyError, TypeError):
+            return DEFAULT_HOTKEY
+
+    def save_hotkey(self):
+        try:
+            os.makedirs(os.path.dirname(SETTINGS_FILE), exist_ok=True)
+            with open(SETTINGS_FILE, "w", encoding="utf-8") as f:
+                json.dump({"hotkey_vk": self.hotkey_vk, "hotkey_name": self.hotkey_name}, f)
+        except OSError:
+            pass  # the key still works for this session
+
+    def capture_hotkey(self):
+        if self.session:
+            return
+        self.capturing = True
+        self.hotkey_btn.config(text="Press a key... (Esc to cancel)")
+        self.hotkey_btn.focus_set()
+
+    def on_capture(self, event):
+        if not self.capturing:
+            return None
+        if event.keysym.startswith(("Shift", "Control", "Alt", "Win", "Super", "Meta")):
+            return "break"
+        if event.keysym != "Escape":
+            self.hotkey_vk, self.hotkey_name = event.keycode, event.keysym
+            self.save_hotkey()
+        self.capturing = False
+        self.hotkey_btn.config(text=f"Pause / resume key: {self.hotkey_name}  (change)")
+        return "break"
+
+    # ---------- input hooks (called on the hook thread: set flags only) ----------
+    def on_key(self, vk, is_down):
+        if not self.session:
+            return False
+        if vk == self.hotkey_vk:
+            if is_down and not self.hotkey_down:
+                self.paused = not self.paused
+                self.armed = False
+            self.hotkey_down = is_down
+            return True  # don't let the pause key reach the document
+        if is_down:
+            self.pause_from_input()
+        return False
+
+    def on_mouse(self, message, x, y):
+        if not (self.session and self.armed):
+            return
+        if message == 0x200:  # mouse move: ignore small bumps
+            if self.mouse_anchor is None:
+                self.mouse_anchor = (x, y)
+            ax, ay = self.mouse_anchor
+            if max(abs(x - ax), abs(y - ay)) <= MOUSE_MOVE_TOLERANCE:
+                return
+        self.pause_from_input()
+
+    def pause_from_input(self):
+        if self.armed and self.input_pauses:
+            self.paused = True
+            self.armed = False
+
     # ---------- focus tracking ----------
     def own_hwnd(self):
         return _user32.GetAncestor(self.root.winfo_id(), 2)  # GA_ROOT
 
+    def target_focused(self):
+        if _user32 is None or self.target_hwnd is None:
+            return True
+        current = _user32.GetForegroundWindow()
+        if self.pause_on_blur.get():
+            return current == self.target_hwnd
+        return current not in (0, self.own_hwnd())  # never type into this app
+
     def wait_for_target(self, i, total):
-        """Block while the target window isn't focused. Returns False if cancelled."""
-        if not self.pause_on_blur.get() or self.target_hwnd is None:
-            return True
-        if _user32.GetForegroundWindow() == self.target_hwnd:
-            return True
-        while _user32.GetForegroundWindow() != self.target_hwnd:
-            if self.cancel_flag:
-                return False
-            self.status_var.set(f"PAUSED at {i}/{total} - click back into your document to resume")
-            time.sleep(0.25)
-        self.status_var.set("Resuming...")
-        time.sleep(1.0)  # grace period so you can settle the cursor
-        return not self.cancel_flag
+        """Block while paused or unfocused. Returns False if cancelled."""
+        while not self.cancel_flag:
+            if self.paused:
+                message = f"PAUSED at {i}/{total} - press {self.hotkey_name} to resume"
+            elif not self.target_focused():
+                message = f"PAUSED at {i}/{total} - click back into your document"
+            elif self.armed:
+                return True
+            else:
+                self.status_var.set("Resuming...")
+                time.sleep(1.0)  # grace period so you can settle the cursor
+                if not self.paused and self.target_focused():
+                    self.mouse_anchor = None
+                    self.armed = True
+                    return True
+                continue
+            self.armed = False
+            self.status_var.set(message)
+            time.sleep(0.1)
+        return False
 
     def char_delay(self):
         wpm = random.uniform(self.wpm_min.get(), self.wpm_max.get())
@@ -255,6 +425,11 @@ class TyperApp:
             return
 
         self.cancel_flag = False
+        self.paused = self.armed = self.hotkey_down = False
+        self.capturing = False
+        self.hotkey_btn.config(text=f"Pause / resume key: {self.hotkey_name}  (change)", state="disabled")
+        self.input_pauses = self.pause_on_input.get()
+        self.session = True
         self.start_btn.config(state="disabled")
         self.cancel_btn.config(state="normal")
         self.progress["value"] = 0
@@ -313,6 +488,12 @@ class TyperApp:
                 browser.close()
 
     def run_typing(self, text, use_humanizer=False):
+        try:
+            self._type_session(text, use_humanizer)
+        except pyautogui.FailSafeException:
+            self.finish("Stopped: mouse was in a screen corner.")
+
+    def _type_session(self, text, use_humanizer):
         if use_humanizer:
             self.status_var.set("Humanizing via cleverhumanizer.ai... (can take ~30s)")
             try:
@@ -340,7 +521,7 @@ class TyperApp:
 
         # Remember which window should receive the typing.
         self.target_hwnd = None
-        if _user32 is not None and self.pause_on_blur.get():
+        if _user32 is not None:
             me = self.own_hwnd()
             while _user32.GetForegroundWindow() in (0, me):
                 if self.cancel_flag:
@@ -385,6 +566,9 @@ class TyperApp:
     def finish(self, message):
         self.status_var.set(message)
         self.target_hwnd = None
+        self.session = self.armed = self.paused = False
+        if self.hooks is not None and self.hooks.ok:
+            self.hotkey_btn.config(state="normal")
         self.start_btn.config(state="normal")
         self.cancel_btn.config(state="disabled")
 
