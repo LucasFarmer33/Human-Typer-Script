@@ -23,11 +23,16 @@ How to use:
      before the countdown ends.
 """
 
+import ctypes
+import json
 import os
+import re
+import subprocess
 import sys
 import threading
 import time
 import random
+import urllib.request
 import tkinter as tk
 from tkinter import ttk, messagebox
 
@@ -40,6 +45,20 @@ if getattr(sys, "frozen", False):
     os.environ["PLAYWRIGHT_BROWSERS_PATH"] = "0"
 
 HUMANIZER_URL = "https://cleverhumanizer.ai/"
+
+APP_VERSION = "1.1.0"
+REPO = "LucasFarmer33/Human-Typer-Script"
+LATEST_RELEASE_API = f"https://api.github.com/repos/{REPO}/releases/latest"
+FROZEN = getattr(sys, "frozen", False)
+
+try:
+    _user32 = ctypes.windll.user32
+except AttributeError:  # not Windows
+    _user32 = None
+
+
+def parse_version(v):
+    return tuple(int(x) for x in re.findall(r"\d+", v)[:3])
 
 NEIGHBOR_KEYS = {
     "a": "sqwz", "b": "vghn", "c": "xdfv", "d": "serfcx", "e": "wsdr",
@@ -54,13 +73,15 @@ NEIGHBOR_KEYS = {
 class TyperApp:
     def __init__(self, root):
         self.root = root
-        self.root.title("Human Typer")
-        self.root.geometry("520x540")
-        self.root.minsize(480, 460)
+        self.root.title(f"Human Typer v{APP_VERSION}")
+        self.root.geometry("520x570")
+        self.root.minsize(480, 490)
         self.root.resizable(True, True)
 
         self.cancel_flag = False
         self.typing_thread = None
+        self.target_hwnd = None
+        self.updating = False
 
         pad = {"padx": 12, "pady": 6}
 
@@ -95,6 +116,11 @@ class TyperApp:
         tk.Checkbutton(root, text="Humanize first via cleverhumanizer.ai (30-3000 words)",
                        variable=self.humanize).pack(anchor="w", padx=12)
 
+        self.pause_on_blur = tk.BooleanVar(value=_user32 is not None)
+        tk.Checkbutton(root, text="Auto-pause if I click away from the target window",
+                       variable=self.pause_on_blur,
+                       state="normal" if _user32 is not None else "disabled").pack(anchor="w", padx=12)
+
         # Status / progress
         self.status_var = tk.StringVar(value="Idle")
         tk.Label(root, textvariable=self.status_var, font=("Segoe UI", 10)).pack(anchor="w", **pad)
@@ -115,6 +141,98 @@ class TyperApp:
         tk.Label(root, text="Tip: click into your target window during the countdown.\n"
                              "Move your mouse to a screen corner anytime to emergency-stop.",
                  fg="gray", justify="left").pack(anchor="w", padx=12, pady=(10, 0))
+
+        if FROZEN:
+            self.root.after(1500, lambda: threading.Thread(target=self.check_for_update, daemon=True).start())
+
+    # ---------- auto-update ----------
+    def check_for_update(self):
+        try:
+            req = urllib.request.Request(LATEST_RELEASE_API, headers={
+                "Accept": "application/vnd.github+json", "User-Agent": "HumanTyper"})
+            with urllib.request.urlopen(req, timeout=10) as r:
+                data = json.load(r)
+            tag = data["tag_name"]
+            if parse_version(tag) <= parse_version(APP_VERSION):
+                return
+            asset = next(a for a in data["assets"] if a["name"].lower() == "humantyper.exe")
+            self.root.after(0, lambda: self.prompt_update(tag, asset["browser_download_url"], asset["size"]))
+        except Exception:
+            pass  # offline / rate-limited / no release: just skip silently
+
+    def prompt_update(self, tag, url, size):
+        if self.typing_thread and self.typing_thread.is_alive():
+            return
+        mb = size / 1048576
+        if messagebox.askyesno("Update available",
+                               f"Version {tag} is available (you have v{APP_VERSION}).\n\n"
+                               f"Download and install it now? (~{mb:.0f} MB, the app will restart)"):
+            self.updating = True
+            self.start_btn.config(state="disabled")
+            self.progress["value"] = 0
+            self.progress["maximum"] = max(1, size)
+            threading.Thread(target=self.download_update, args=(url, size), daemon=True).start()
+
+    def download_update(self, url, size):
+        exe = sys.executable
+        new, old = exe + ".new", exe + ".old"
+        try:
+            req = urllib.request.Request(url, headers={"User-Agent": "HumanTyper"})
+            done = 0
+            with urllib.request.urlopen(req, timeout=30) as r, open(new, "wb") as f:
+                while True:
+                    chunk = r.read(1 << 20)
+                    if not chunk:
+                        break
+                    f.write(chunk)
+                    done += len(chunk)
+                    self.progress["value"] = done
+                    self.status_var.set(f"Downloading update... {done / 1048576:.0f}/{size / 1048576:.0f} MB")
+            if done != size:
+                raise RuntimeError("Download was incomplete.")
+            # A running exe can be renamed on Windows, so swap files in place.
+            if os.path.exists(old):
+                os.remove(old)
+            os.replace(exe, old)
+            try:
+                os.replace(new, exe)
+            except Exception:
+                os.replace(old, exe)  # roll back
+                raise
+            self.status_var.set("Update installed. Restarting...")
+            env = dict(os.environ, PYINSTALLER_RESET_ENVIRONMENT="1")
+            subprocess.Popen([exe], env=env, close_fds=True)
+            self.root.after(500, self.root.destroy)
+        except Exception as e:
+            try:
+                if os.path.exists(new):
+                    os.remove(new)
+            except OSError:
+                pass
+            self.updating = False
+            self.start_btn.config(state="normal")
+            self.status_var.set("Update failed - continuing with current version.")
+            msg = str(e)
+            self.root.after(0, lambda: messagebox.showwarning("Update failed", msg))
+
+    # ---------- focus tracking ----------
+    def own_hwnd(self):
+        return _user32.GetAncestor(self.root.winfo_id(), 2)  # GA_ROOT
+
+    def wait_for_target(self, i, total):
+        """Block while the target window isn't focused. Returns False if cancelled."""
+        if not self.pause_on_blur.get() or self.target_hwnd is None:
+            return True
+        if _user32.GetForegroundWindow() == self.target_hwnd:
+            return True
+        while _user32.GetForegroundWindow() != self.target_hwnd:
+            if self.cancel_flag:
+                return False
+            self.status_var.set(f"PAUSED at {i}/{total} - click back into your document to resume")
+            time.sleep(0.25)
+        self.status_var.set("Resuming...")
+        time.sleep(1.0)  # grace period so you can settle the cursor
+        return not self.cancel_flag
 
     def char_delay(self):
         wpm = random.uniform(self.wpm_min.get(), self.wpm_max.get())
@@ -220,6 +338,19 @@ class TyperApp:
             self.status_var.set(f"Click into target window... starting in {s}s")
             time.sleep(1)
 
+        # Remember which window should receive the typing.
+        self.target_hwnd = None
+        if _user32 is not None and self.pause_on_blur.get():
+            me = self.own_hwnd()
+            while _user32.GetForegroundWindow() in (0, me):
+                if self.cancel_flag:
+                    self.finish("Cancelled.")
+                    return
+                self.status_var.set("Waiting - click into the window you want me to type in...")
+                time.sleep(0.25)
+            time.sleep(0.3)
+            self.target_hwnd = _user32.GetForegroundWindow()
+
         self.status_var.set("Typing...")
         total = len(text)
 
@@ -230,11 +361,20 @@ class TyperApp:
 
             wrong = self.maybe_typo(char)
             if wrong:
+                if not self.wait_for_target(i, total):
+                    self.finish("Cancelled mid-way.")
+                    return
                 pyautogui.write(wrong)
                 time.sleep(random.uniform(0.15, 0.8))
+                if not self.wait_for_target(i, total):
+                    self.finish("Cancelled mid-way.")
+                    return
                 pyautogui.press("backspace")
                 time.sleep(self.char_delay() * 0.5)
 
+            if not self.wait_for_target(i, total):
+                self.finish("Cancelled mid-way.")
+                return
             pyautogui.write(char)
             self.progress["value"] = i + 1
             self.status_var.set(f"Typing... {i + 1}/{total}")
@@ -244,11 +384,17 @@ class TyperApp:
 
     def finish(self, message):
         self.status_var.set(message)
+        self.target_hwnd = None
         self.start_btn.config(state="normal")
         self.cancel_btn.config(state="disabled")
 
 
 if __name__ == "__main__":
+    if FROZEN:  # clean up the previous version left behind by an update
+        try:
+            os.remove(sys.executable + ".old")
+        except OSError:
+            pass
     root = tk.Tk()
     app = TyperApp(root)
     root.mainloop()
